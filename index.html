@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DeepSeek Chat</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { padding: 20px; background-color: #f8f9fa; }
+        .card { margin-bottom: 20px; }
+        #response { min-height: 200px; background: white; padding: 15px; border-radius: 5px; }
+        .spinner-border { display: none; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="card">
+            <div class="card-body">
+                <h1 class="card-title">DeepSeek Chat</h1>
+                <form id="chatForm">
+                    <div class="mb-3">
+                        <label for="question" class="form-label">Your question:</label>
+                        <textarea class="form-control" id="question" rows="3" required></textarea>
+                    </div>
+                    <div class="mb-3">
+                        <label for="language" class="form-label">Language:</label>
+                        <select class="form-select" id="language">
+                            <option value="en">English</option>
+                            <option value="ru">Russian</option>
+                        </select>
+                    </div>
+                    <div class="mb-3">
+                        <label for="fileInput" class="form-label">Upload file (PDF/TXT):</label>
+                        <input class="form-control" type="file" id="fileInput" accept=".pdf,.txt">
+                    </div>
+                    <button type="submit" class="btn btn-primary">Submit</button>
+                    <div class="spinner-border text-primary mt-3" role="status">
+                        <span class="visually-hidden">Loading...</span>
+                    </div>
+                </form>
+            </div>
+        </div>
+        
+        <div class="card">
+            <div class="card-body">
+                <h5 class="card-title">Response:</h5>
+                <div id="response"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        document.getElementById('chatForm').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            
+            const question = document.getElementById('question').value.trim();
+            if (!question) {
+                alert('Please enter your question');
+                return;
+            }
+
+            const spinner = document.querySelector('.spinner-border');
+            const responseDiv = document.getElementById('response');
+            
+            spinner.style.display = 'inline-block';
+            responseDiv.innerHTML = '';
+            
+            try {
+                const formData = new FormData();
+                formData.append('question', question);
+                formData.append('language', document.getElementById('language').value);
+                
+                const fileInput = document.getElementById('fileInput');
+                if (fileInput.files.length > 0) {
+                    formData.append('file', fileInput.files[0]);
+                }
+
+                const response = await fetch('/ask', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (!response.ok) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+
+                const data = await response.json();
+                if (data.error) {
+                    throw new Error(data.error);
+                }
+
+                responseDiv.innerHTML = data.response;
+            } catch (error) {
+                responseDiv.innerHTML = `<div class="alert alert-danger">Error: ${error.message}</div>`;
+            } finally {
+                spinner.style.display = 'none';
+            }
+        });
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>

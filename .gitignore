@@ -1,0 +1,47 @@
+# Binaries для программ
+/bin/
+/out/
+/dist/
+
+# Файлы специфичные для Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Тестовые бинарные файлы
+*.test
+
+# Файлы вывода
+*.out
+
+# Файлы зависимостей
+/vendor/
+/go.mod
+/go.sum
+
+# Файлы IDE
+.idea/
+*.swp
+*.swo
+*~
+
+# Файлы операционной системы
+.DS_Store
+Thumbs.db
+
+# Файлы окружения (ВАЖНО!)
+.env
+.env.local
+.env.*.local
+
+# Файлы логов
+*.log
+
+# Коverage отчеты
+coverage.txt
+coverage.html
+
+# Билд артефакты
+/build/
