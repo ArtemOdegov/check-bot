@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,47 +18,282 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/ledongthuc/pdf"
 	"github.com/pkoukk/tiktoken-go"
+	"golang.org/x/time/rate"
 )
 
 const (
 	deepSeekURL   = "https://api.deepseek.com/v1/chat/completions"
 	serverPort    = ":8080"
-	apiTimeout    = 300 * time.Second // Увеличили таймаут для больших файлов
+	apiTimeout    = 300 * time.Second
 	uploadPath    = "./uploads"
 	maxUploadSize = 10 << 20 // 10 MB
-	maxTokens     = 3500     // Оставляем место для ответа
+	maxTokens     = 3500
 )
 
 var (
 	apiClient = &http.Client{
 		Timeout: apiTimeout,
 	}
-	cache  sync.Map
-	logger = log.New(os.Stdout, "[DEEPSEEK-API] ", log.LstdFlags|log.Lshortfile)
+	cache             sync.Map
+	logger            = log.New(os.Stdout, "[DEEPSEEK-API] ", log.LstdFlags|log.Lshortfile)
+	securityLogger    = log.New(os.Stdout, "[SECURITY] ", log.LstdFlags|log.Lshortfile)
+	ipRateLimiter     = NewIPRateLimiter(rate.Limit(10), 20) // 10 req/sec, burst 20
+	fileValidator     = NewFileValidator(maxUploadSize)
+	securityAudit     = NewSecurityAudit(securityLogger)
+	enhancedProcessor = NewEnhancedFileProcessor(maxUploadSize)
 )
 
-func init() {
-	if err := initEnvironment(); err != nil {
-		logger.Fatalf("Initialization failed: %v", err)
+// IPRateLimiter структура для rate limiting по IP
+type IPRateLimiter struct {
+	ips map[string]*rate.Limiter
+	mu  *sync.RWMutex
+	r   rate.Limit
+	b   int
+}
+
+func NewIPRateLimiter(r rate.Limit, b int) *IPRateLimiter {
+	return &IPRateLimiter{
+		ips: make(map[string]*rate.Limiter),
+		mu:  &sync.RWMutex{},
+		r:   r,
+		b:   b,
 	}
 }
 
-func initEnvironment() error {
-	if err := godotenv.Load(); err != nil {
-		logger.Printf("Note: .env file not found - using system environment variables")
+func (i *IPRateLimiter) AddIP(ip string) *rate.Limiter {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	limiter := rate.NewLimiter(i.r, i.b)
+	i.ips[ip] = limiter
+
+	return limiter
+}
+
+func (i *IPRateLimiter) GetLimiter(ip string) *rate.Limiter {
+	i.mu.Lock()
+	limiter, exists := i.ips[ip]
+	if !exists {
+		i.mu.Unlock()
+		return i.AddIP(ip)
+	}
+	i.mu.Unlock()
+
+	return limiter
+}
+
+// FileValidator структура для валидации файлов
+type FileValidator struct {
+	allowedTypes map[string]string
+	maxSize      int64
+}
+
+func NewFileValidator(maxSize int64) *FileValidator {
+	return &FileValidator{
+		maxSize: maxSize,
+		allowedTypes: map[string]string{
+			".pdf":  "application/pdf",
+			".txt":  "text/plain",
+			".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		},
+	}
+}
+
+func (fv *FileValidator) ValidateFile(fileHeader *multipart.FileHeader) error {
+	if fileHeader.Size > fv.maxSize {
+		return fmt.Errorf("file size exceeds limit: %d bytes", fv.maxSize)
 	}
 
-	if err := os.MkdirAll(uploadPath, os.ModePerm); err != nil {
-		return fmt.Errorf("failed to create upload directory: %v", err)
+	ext := strings.ToLower(filepath.Ext(fileHeader.Filename))
+	if _, allowed := fv.allowedTypes[ext]; !allowed {
+		return fmt.Errorf("unsupported file type: %s", ext)
 	}
 
-	if os.Getenv("DEEPSEEK_API_KEY") == "" {
-		logger.Println("Warning: DEEPSEEK_API_KEY environment variable not set")
+	file, err := fileHeader.Open()
+	if err != nil {
+		return fmt.Errorf("failed to open file: %v", err)
+	}
+	defer file.Close()
+
+	buffer := make([]byte, 512)
+	_, err = file.Read(buffer)
+	if err != nil && err != io.EOF {
+		return fmt.Errorf("failed to read file: %v", err)
+	}
+
+	mimeType := http.DetectContentType(buffer)
+	expectedMime, exists := fv.allowedTypes[ext]
+	if exists && !strings.HasPrefix(mimeType, expectedMime) {
+		return fmt.Errorf("file content doesn't match extension: expected %s, got %s", expectedMime, mimeType)
+	}
+
+	switch ext {
+	case ".pdf":
+		if !bytes.HasPrefix(buffer, []byte("%PDF")) {
+			return fmt.Errorf("invalid PDF file: missing PDF signature")
+		}
+	case ".docx":
+		if !bytes.HasPrefix(buffer, []byte("PK")) {
+			return fmt.Errorf("invalid DOCX file: not a valid zip archive")
+		}
 	}
 
 	return nil
 }
 
+func (fv *FileValidator) SanitizeFilename(filename string) string {
+	dangerousChars := []string{"..", "/", "\\", ":", "*", "?", "\"", "<", ">", "|"}
+	for _, char := range dangerousChars {
+		filename = strings.ReplaceAll(filename, char, "_")
+	}
+
+	if len(filename) > 100 {
+		ext := filepath.Ext(filename)
+		name := filename[:100-len(ext)]
+		filename = name + ext
+	}
+
+	return filename
+}
+
+// SecurityAudit структура для аудита безопасности
+type SecurityAudit struct {
+	logger *log.Logger
+}
+
+func NewSecurityAudit(logger *log.Logger) *SecurityAudit {
+	return &SecurityAudit{logger: logger}
+}
+
+func (sa *SecurityAudit) LogRequest(r *http.Request, requestID string) {
+	sa.logger.Printf("[%s] %s %s from %s", requestID, r.Method, r.URL.Path, getRealIP(r))
+}
+
+func (sa *SecurityAudit) LogRateLimitHit(r *http.Request, requestID string) {
+	sa.logger.Printf("[RATE_LIMIT][%s] Rate limit hit for %s", requestID, getRealIP(r))
+}
+
+func (sa *SecurityAudit) LogFileValidation(r *http.Request, requestID, filename string, success bool) {
+	status := "SUCCESS"
+	if !success {
+		status = "FAILED"
+	}
+	sa.logger.Printf("[FILE_VALIDATION][%s] %s - %s from %s", requestID, filename, status, getRealIP(r))
+}
+
+// EnhancedFileProcessor с валидацией
+type EnhancedFileProcessor struct {
+	validator *FileValidator
+}
+
+func NewEnhancedFileProcessor(maxFileSize int64) *EnhancedFileProcessor {
+	return &EnhancedFileProcessor{
+		validator: NewFileValidator(maxFileSize),
+	}
+}
+
+func (efp *EnhancedFileProcessor) ProcessFileWithValidation(fileHeader *multipart.FileHeader) (string, string, error) {
+	if err := efp.validator.ValidateFile(fileHeader); err != nil {
+		return "", "", fmt.Errorf("file validation failed: %v", err)
+	}
+
+	safeFilename := efp.validator.SanitizeFilename(fileHeader.Filename)
+
+	fp := FileProcessor{}
+	filePath := filepath.Join(uploadPath, safeFilename)
+
+	file, err := fileHeader.Open()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to open file: %v", err)
+	}
+	defer file.Close()
+
+	if err := saveFile(file, filePath); err != nil {
+		return "", "", fmt.Errorf("failed to save file: %v", err)
+	}
+	defer os.Remove(filePath)
+
+	content, err := fp.ProcessFile(filePath)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to process file: %v", err)
+	}
+
+	return content, safeFilename, nil
+}
+
+// Middleware функции
+func RateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := getRealIP(r)
+		limiter := ipRateLimiter.GetLimiter(ip)
+
+		if !limiter.Allow() {
+			securityAudit.LogRateLimitHit(r, "RATE_LIMIT")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			json.NewEncoder(w).Encode(map[string]string{
+				"error": "Rate limit exceeded. Please try again later.",
+			})
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func SecurityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-XSS-Protection", "1; mode=block")
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func CORSMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		allowedOrigins := []string{"https://yourdomain.com", "http://localhost:3000", "http://localhost:8080"}
+
+		allowed := false
+		for _, o := range allowedOrigins {
+			if origin == o {
+				allowed = true
+				break
+			}
+		}
+
+		if allowed {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS, PUT, DELETE")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Max-Age", "86400")
+
+		if r.Method == "OPTIONS" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func getRealIP(r *http.Request) string {
+	if ip := r.Header.Get("X-Real-IP"); ip != "" {
+		return ip
+	}
+	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
+		return ip
+	}
+	return r.RemoteAddr
+}
+
+// Остальные структуры и функции
 type FileProcessor struct{}
 
 func (fp *FileProcessor) ProcessFile(filePath string) (string, error) {
@@ -138,12 +374,46 @@ func (fp *FileProcessor) processText(txtPath string) (string, error) {
 	return string(content), nil
 }
 
+func init() {
+	if err := initEnvironment(); err != nil {
+		logger.Fatalf("Initialization failed: %v", err)
+	}
+}
+
+func initEnvironment() error {
+	if err := godotenv.Load(); err != nil {
+		logger.Printf("Note: .env file not found - using system environment variables")
+	}
+
+	if err := os.MkdirAll(uploadPath, os.ModePerm); err != nil {
+		return fmt.Errorf("failed to create upload directory: %v", err)
+	}
+
+	if os.Getenv("DEEPSEEK_API_KEY") == "" {
+		logger.Println("Warning: DEEPSEEK_API_KEY environment variable not set")
+	}
+
+	return nil
+}
+
 func main() {
+	// Создаем основной handler
+	mainHandler := http.HandlerFunc(handleAPIRequest)
+
+	// Применяем middleware в правильном порядке
+	chainedHandler := CORSMiddleware(
+		SecurityHeadersMiddleware(
+			RateLimitMiddleware(mainHandler),
+		),
+	)
+
 	http.HandleFunc("/", serveHomePage)
-	http.HandleFunc("/ask", handleAPIRequest)
+	http.Handle("/ask", chainedHandler)
 	http.Handle("/uploads/", http.StripPrefix("/uploads/", http.FileServer(http.Dir(uploadPath))))
 
 	logger.Printf("Server starting on port %s", serverPort)
+	logger.Printf("Security features enabled: Rate limiting, File validation, CORS, Security headers")
+
 	if err := http.ListenAndServe(serverPort, nil); err != nil {
 		logger.Fatalf("Server failed: %v", err)
 	}
@@ -154,7 +424,6 @@ func serveHomePage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
 	http.ServeFile(w, r, "index.html")
 }
 
@@ -162,6 +431,7 @@ func handleAPIRequest(w http.ResponseWriter, r *http.Request) {
 	startTime := time.Now()
 	requestID := fmt.Sprintf("%d", startTime.UnixNano())
 
+	securityAudit.LogRequest(r, requestID)
 	logger.Printf("[%s] New request received", requestID)
 	defer logger.Printf("[%s] Request completed in %v", requestID, time.Since(startTime))
 
@@ -186,7 +456,6 @@ func handleAPIRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse form data
 	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
 		sendErrorResponse(w, requestID, "Failed to parse form data", err, http.StatusBadRequest)
 		return
@@ -209,7 +478,6 @@ func handleAPIRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if client accepts streaming
 	acceptsStream := strings.Contains(r.Header.Get("Accept"), "text/event-stream")
 
 	if acceptsStream {
@@ -217,6 +485,29 @@ func handleAPIRequest(w http.ResponseWriter, r *http.Request) {
 	} else {
 		handleRegularRequest(w, r, apiKey, question, fileContent, fileName, language, requestID)
 	}
+}
+
+func processUploadedFile(r *http.Request, requestID string) (string, string, error) {
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		if err == http.ErrMissingFile {
+			logger.Printf("[%s] No file uploaded", requestID)
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("failed to get uploaded file: %v", err)
+	}
+	defer file.Close()
+
+	logger.Printf("[%s] Processing file: %s (%d bytes)", requestID, header.Filename, header.Size)
+
+	content, fileName, err := enhancedProcessor.ProcessFileWithValidation(header)
+	if err != nil {
+		securityAudit.LogFileValidation(r, requestID, header.Filename, false)
+		return "", "", err
+	}
+
+	securityAudit.LogFileValidation(r, requestID, header.Filename, true)
+	return content, fileName, nil
 }
 
 func handleStreamingRequest(w http.ResponseWriter, r *http.Request, apiKey, question, fileContent, fileName, language, requestID string) {
@@ -374,34 +665,6 @@ func sendToDeepSeekAPI(ctx context.Context, apiKey, question, fileContent, fileN
 	}
 
 	return result.Choices[0].Message.Content, nil
-}
-
-func processUploadedFile(r *http.Request, requestID string) (string, string, error) {
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		if err == http.ErrMissingFile {
-			logger.Printf("[%s] No file uploaded", requestID)
-			return "", "", nil
-		}
-		return "", "", fmt.Errorf("failed to get uploaded file: %v", err)
-	}
-	defer file.Close()
-
-	logger.Printf("[%s] Processing file: %s (%d bytes)", requestID, header.Filename, header.Size)
-
-	filePath := filepath.Join(uploadPath, fmt.Sprintf("%s_%s", requestID, header.Filename))
-	if err := saveFile(file, filePath); err != nil {
-		return "", "", fmt.Errorf("failed to save file: %v", err)
-	}
-	defer os.Remove(filePath)
-
-	fp := FileProcessor{}
-	content, err := fp.ProcessFile(filePath)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to process file: %v", err)
-	}
-
-	return content, header.Filename, nil
 }
 
 func saveFile(src io.Reader, dstPath string) error {
