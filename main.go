@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -17,7 +16,9 @@ import (
 
 	"github.com/joho/godotenv"
 	"github.com/ledongthuc/pdf"
+	"github.com/pkg/errors"
 	"github.com/pkoukk/tiktoken-go"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/time/rate"
 )
 
@@ -33,14 +34,17 @@ const (
 var (
 	apiClient = &http.Client{
 		Timeout: apiTimeout,
+		Transport: &http.Transport{
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 10,
+			IdleConnTimeout:     90 * time.Second,
+		},
 	}
 	cache             sync.Map
-	logger            = log.New(os.Stdout, "[DEEPSEEK-API] ", log.LstdFlags|log.Lshortfile)
-	securityLogger    = log.New(os.Stdout, "[SECURITY] ", log.LstdFlags|log.Lshortfile)
 	ipRateLimiter     = NewIPRateLimiter(rate.Limit(10), 20) // 10 req/sec, burst 20
 	fileValidator     = NewFileValidator(maxUploadSize)
-	securityAudit     = NewSecurityAudit(securityLogger)
 	enhancedProcessor = NewEnhancedFileProcessor(maxUploadSize)
+	log               = logrus.New()
 )
 
 // IPRateLimiter структура для rate limiting по IP
@@ -156,31 +160,6 @@ func (fv *FileValidator) SanitizeFilename(filename string) string {
 	return filename
 }
 
-// SecurityAudit структура для аудита безопасности
-type SecurityAudit struct {
-	logger *log.Logger
-}
-
-func NewSecurityAudit(logger *log.Logger) *SecurityAudit {
-	return &SecurityAudit{logger: logger}
-}
-
-func (sa *SecurityAudit) LogRequest(r *http.Request, requestID string) {
-	sa.logger.Printf("[%s] %s %s from %s", requestID, r.Method, r.URL.Path, getRealIP(r))
-}
-
-func (sa *SecurityAudit) LogRateLimitHit(r *http.Request, requestID string) {
-	sa.logger.Printf("[RATE_LIMIT][%s] Rate limit hit for %s", requestID, getRealIP(r))
-}
-
-func (sa *SecurityAudit) LogFileValidation(r *http.Request, requestID, filename string, success bool) {
-	status := "SUCCESS"
-	if !success {
-		status = "FAILED"
-	}
-	sa.logger.Printf("[FILE_VALIDATION][%s] %s - %s from %s", requestID, filename, status, getRealIP(r))
-}
-
 // EnhancedFileProcessor с валидацией
 type EnhancedFileProcessor struct {
 	validator *FileValidator
@@ -228,7 +207,14 @@ func RateLimitMiddleware(next http.Handler) http.Handler {
 		limiter := ipRateLimiter.GetLimiter(ip)
 
 		if !limiter.Allow() {
-			securityAudit.LogRateLimitHit(r, "RATE_LIMIT")
+			log.WithFields(logrus.Fields{
+				"ip":         ip,
+				"path":       r.URL.Path,
+				"method":     r.Method,
+				"user_agent": r.UserAgent(),
+				"rate_limit": "exceeded",
+			}).Warn("Rate limit exceeded")
+
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
 			json.NewEncoder(w).Encode(map[string]string{
@@ -283,6 +269,57 @@ func CORSMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// LoggingMiddleware для structured logging
+func LoggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startTime := time.Now()
+		requestID := fmt.Sprintf("%d", startTime.UnixNano())
+		ip := getRealIP(r)
+
+		// Создаем логгер с контекстом запроса
+		requestLogger := log.WithFields(logrus.Fields{
+			"request_id": requestID,
+			"method":     r.Method,
+			"path":       r.URL.Path,
+			"ip":         ip,
+			"user_agent": r.UserAgent(),
+			"referer":    r.Referer(),
+		})
+
+		// Добавляем context с логгером и request ID
+		ctx := context.WithValue(r.Context(), "logger", requestLogger)
+		ctx = context.WithValue(ctx, "request_id", requestID)
+		r = r.WithContext(ctx)
+
+		// Логируем начало запроса
+		requestLogger.Info("Request started")
+
+		// Обертываем ResponseWriter для захвата статуса кода
+		wrappedWriter := &responseWriter{w, http.StatusOK}
+
+		next.ServeHTTP(wrappedWriter, r)
+
+		// Логируем завершение запроса
+		duration := time.Since(startTime)
+		requestLogger.WithFields(logrus.Fields{
+			"status_code": wrappedWriter.statusCode,
+			"duration_ms": duration.Milliseconds(),
+			"duration":    duration.String(),
+		}).Info("Request completed")
+	})
+}
+
+// responseWriter для захвата статуса кода
+type responseWriter struct {
+	http.ResponseWriter
+	statusCode int
+}
+
+func (rw *responseWriter) WriteHeader(code int) {
+	rw.statusCode = code
+	rw.ResponseWriter.WriteHeader(code)
+}
+
 func getRealIP(r *http.Request) string {
 	if ip := r.Header.Get("X-Real-IP"); ip != "" {
 		return ip
@@ -293,12 +330,32 @@ func getRealIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+// getLoggerFromContext возвращает логгер из контекста
+func getLoggerFromContext(ctx context.Context) *logrus.Entry {
+	if logger, ok := ctx.Value("logger").(*logrus.Entry); ok {
+		return logger
+	}
+	return log.WithField("context", "no_logger")
+}
+
+// getRequestIDFromContext возвращает request ID из контекста
+func getRequestIDFromContext(ctx context.Context) string {
+	if requestID, ok := ctx.Value("request_id").(string); ok {
+		return requestID
+	}
+	return "unknown"
+}
+
 // Остальные структуры и функции
 type FileProcessor struct{}
 
 func (fp *FileProcessor) ProcessFile(filePath string) (string, error) {
 	ext := strings.ToLower(filepath.Ext(filePath))
-	logger.Printf("Processing file: %s (type: %s)", filePath, ext)
+
+	log.WithFields(logrus.Fields{
+		"file_path": filePath,
+		"file_type": ext,
+	}).Debug("Processing file")
 
 	switch ext {
 	case ".pdf":
@@ -323,13 +380,15 @@ func countTokens(text string) (int, error) {
 func (fp *FileProcessor) processPDF(pdfPath string) (string, error) {
 	f, r, err := pdf.Open(pdfPath)
 	if err != nil {
-		return "", fmt.Errorf("failed to open PDF: %v", err)
+		return "", errors.Wrap(err, "failed to open PDF")
 	}
 	defer f.Close()
 
 	var content strings.Builder
 	totalPages := r.NumPage()
 	tokenCount := 0
+
+	log.WithField("total_pages", totalPages).Debug("PDF processing started")
 
 	for pageNum := 1; pageNum <= totalPages; pageNum++ {
 		p := r.Page(pageNum)
@@ -339,16 +398,20 @@ func (fp *FileProcessor) processPDF(pdfPath string) (string, error) {
 
 		text, err := p.GetPlainText(nil)
 		if err != nil {
-			return "", fmt.Errorf("failed to extract text from page %d: %v", pageNum, err)
+			return "", errors.Wrapf(err, "failed to extract text from page %d", pageNum)
 		}
 
 		pageTokens, err := countTokens(text)
 		if err != nil {
-			return "", fmt.Errorf("failed to count tokens: %v", err)
+			return "", errors.Wrap(err, "failed to count tokens")
 		}
 
 		if tokenCount+pageTokens > maxTokens {
-			logger.Printf("Reached token limit (%d), stopping extraction", maxTokens)
+			log.WithFields(logrus.Fields{
+				"current_tokens": tokenCount,
+				"page_tokens":    pageTokens,
+				"max_tokens":     maxTokens,
+			}).Warn("Reached token limit, stopping extraction")
 			break
 		}
 
@@ -359,38 +422,76 @@ func (fp *FileProcessor) processPDF(pdfPath string) (string, error) {
 
 	extractedText := content.String()
 	if len(extractedText) == 0 {
-		return "", fmt.Errorf("no text content found in PDF")
+		return "", errors.New("no text content found in PDF")
 	}
 
-	logger.Printf("Extracted %d tokens from PDF", tokenCount)
+	log.WithFields(logrus.Fields{
+		"total_tokens": tokenCount,
+		"text_length":  len(extractedText),
+	}).Info("PDF processed successfully")
+
 	return extractedText, nil
 }
 
 func (fp *FileProcessor) processText(txtPath string) (string, error) {
 	content, err := os.ReadFile(txtPath)
 	if err != nil {
-		return "", fmt.Errorf("failed to read text file: %v", err)
+		return "", errors.Wrap(err, "failed to read text file")
 	}
+
+	log.WithFields(logrus.Fields{
+		"file_path":    txtPath,
+		"file_size":    len(content),
+		"content_type": http.DetectContentType(content),
+	}).Debug("Text file processed")
+
 	return string(content), nil
 }
 
 func init() {
+	// Настройка логирования
+	setupLogging()
+
 	if err := initEnvironment(); err != nil {
-		logger.Fatalf("Initialization failed: %v", err)
+		log.WithError(err).Fatal("Initialization failed")
 	}
+}
+
+func setupLogging() {
+	// Настройка формата в зависимости от окружения
+	if os.Getenv("APP_ENV") == "production" {
+		log.SetFormatter(&logrus.JSONFormatter{
+			TimestampFormat: "2006-01-02 15:04:05",
+			FieldMap: logrus.FieldMap{
+				logrus.FieldKeyTime:  "timestamp",
+				logrus.FieldKeyLevel: "level",
+				logrus.FieldKeyMsg:   "message",
+				logrus.FieldKeyFunc:  "caller",
+			},
+		})
+	} else {
+		log.SetFormatter(&logrus.TextFormatter{
+			FullTimestamp:   true,
+			TimestampFormat: "2006-01-02 15:04:05",
+			ForceColors:     true,
+		})
+		log.SetLevel(logrus.DebugLevel)
+	}
+
+	log.SetOutput(os.Stdout)
 }
 
 func initEnvironment() error {
 	if err := godotenv.Load(); err != nil {
-		logger.Printf("Note: .env file not found - using system environment variables")
+		log.Info("No .env file found - using system environment variables")
 	}
 
 	if err := os.MkdirAll(uploadPath, os.ModePerm); err != nil {
-		return fmt.Errorf("failed to create upload directory: %v", err)
+		return errors.Wrap(err, "failed to create upload directory")
 	}
 
 	if os.Getenv("DEEPSEEK_API_KEY") == "" {
-		logger.Println("Warning: DEEPSEEK_API_KEY environment variable not set")
+		log.Warn("DEEPSEEK_API_KEY environment variable not set")
 	}
 
 	return nil
@@ -403,7 +504,9 @@ func main() {
 	// Применяем middleware в правильном порядке
 	chainedHandler := CORSMiddleware(
 		SecurityHeadersMiddleware(
-			RateLimitMiddleware(mainHandler),
+			RateLimitMiddleware(
+				LoggingMiddleware(mainHandler),
+			),
 		),
 	)
 
@@ -411,29 +514,40 @@ func main() {
 	http.Handle("/ask", chainedHandler)
 	http.Handle("/uploads/", http.StripPrefix("/uploads/", http.FileServer(http.Dir(uploadPath))))
 
-	logger.Printf("Server starting on port %s", serverPort)
-	logger.Printf("Security features enabled: Rate limiting, File validation, CORS, Security headers")
+	log.WithFields(logrus.Fields{
+		"port":            serverPort,
+		"max_upload_size": maxUploadSize,
+		"api_timeout":     apiTimeout.Seconds(),
+	}).Info("Server starting with security features")
 
 	if err := http.ListenAndServe(serverPort, nil); err != nil {
-		logger.Fatalf("Server failed: %v", err)
+		log.WithError(err).Fatal("Server failed to start")
 	}
 }
 
 func serveHomePage(w http.ResponseWriter, r *http.Request) {
+	logger := getLoggerFromContext(r.Context())
+
 	if r.Method != "GET" {
+		logger.WithField("method", r.Method).Warn("Method not allowed")
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
+	logger.Debug("Serving home page")
 	http.ServeFile(w, r, "index.html")
 }
 
 func handleAPIRequest(w http.ResponseWriter, r *http.Request) {
-	startTime := time.Now()
-	requestID := fmt.Sprintf("%d", startTime.UnixNano())
+	ctx := r.Context()
+	logger := getLoggerFromContext(ctx)
 
-	securityAudit.LogRequest(r, requestID)
-	logger.Printf("[%s] New request received", requestID)
-	defer logger.Printf("[%s] Request completed in %v", requestID, time.Since(startTime))
+	defer func() {
+		if err := recover(); err != nil {
+			logger.WithField("panic", err).Error("Recovered from panic")
+			sendErrorResponse(w, ctx, "Internal server error", nil, http.StatusInternalServerError)
+		}
+	}()
 
 	// Set CORS headers
 	w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -441,29 +555,34 @@ func handleAPIRequest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 
 	if r.Method == "OPTIONS" {
+		logger.Debug("Handling OPTIONS request")
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	if r.Method != "POST" {
-		sendErrorResponse(w, requestID, "Method not allowed", nil, http.StatusMethodNotAllowed)
+		logger.WithField("method", r.Method).Warn("Method not allowed")
+		sendErrorResponse(w, ctx, "Method not allowed", nil, http.StatusMethodNotAllowed)
 		return
 	}
 
 	apiKey := os.Getenv("DEEPSEEK_API_KEY")
 	if apiKey == "" {
-		sendErrorResponse(w, requestID, "API key not configured", nil, http.StatusInternalServerError)
+		logger.Error("DeepSeek API key not configured")
+		sendErrorResponse(w, ctx, "API key not configured", nil, http.StatusInternalServerError)
 		return
 	}
 
 	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
-		sendErrorResponse(w, requestID, "Failed to parse form data", err, http.StatusBadRequest)
+		logger.WithError(err).Warn("Failed to parse multipart form")
+		sendErrorResponse(w, ctx, "Failed to parse form data", err, http.StatusBadRequest)
 		return
 	}
 
 	question := strings.TrimSpace(r.FormValue("question"))
 	if question == "" {
-		sendErrorResponse(w, requestID, "Question cannot be empty", nil, http.StatusBadRequest)
+		logger.Warn("Empty question received")
+		sendErrorResponse(w, ctx, "Question cannot be empty", nil, http.StatusBadRequest)
 		return
 	}
 
@@ -472,56 +591,83 @@ func handleAPIRequest(w http.ResponseWriter, r *http.Request) {
 		language = "en"
 	}
 
-	fileContent, fileName, err := processUploadedFile(r, requestID)
+	logger.WithFields(logrus.Fields{
+		"question_length": len(question),
+		"language":        language,
+	}).Debug("Processing request")
+
+	fileContent, fileName, err := processUploadedFile(r, ctx)
 	if err != nil {
-		sendErrorResponse(w, requestID, "File processing failed", err, http.StatusInternalServerError)
+		logger.WithError(err).Error("File processing failed")
+		sendErrorResponse(w, ctx, "File processing failed", err, http.StatusInternalServerError)
 		return
+	}
+
+	if fileName != "" {
+		logger.WithFields(logrus.Fields{
+			"file_name":    fileName,
+			"content_size": len(fileContent),
+		}).Info("File processed successfully")
 	}
 
 	acceptsStream := strings.Contains(r.Header.Get("Accept"), "text/event-stream")
 
 	if acceptsStream {
-		handleStreamingRequest(w, r, apiKey, question, fileContent, fileName, language, requestID)
+		logger.Debug("Handling streaming request")
+		handleStreamingRequest(w, r, apiKey, question, fileContent, fileName, language, ctx)
 	} else {
-		handleRegularRequest(w, r, apiKey, question, fileContent, fileName, language, requestID)
+		logger.Debug("Handling regular request")
+		handleRegularRequest(w, r, apiKey, question, fileContent, fileName, language, ctx)
 	}
 }
 
-func processUploadedFile(r *http.Request, requestID string) (string, string, error) {
+func processUploadedFile(r *http.Request, ctx context.Context) (string, string, error) {
+	logger := getLoggerFromContext(ctx)
+
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		if err == http.ErrMissingFile {
-			logger.Printf("[%s] No file uploaded", requestID)
+			logger.Debug("No file uploaded")
 			return "", "", nil
 		}
-		return "", "", fmt.Errorf("failed to get uploaded file: %v", err)
+		return "", "", errors.Wrap(err, "failed to get uploaded file")
 	}
 	defer file.Close()
 
-	logger.Printf("[%s] Processing file: %s (%d bytes)", requestID, header.Filename, header.Size)
+	logger.WithFields(logrus.Fields{
+		"file_name": header.Filename,
+		"file_size": header.Size,
+	}).Info("Processing uploaded file")
 
 	content, fileName, err := enhancedProcessor.ProcessFileWithValidation(header)
 	if err != nil {
-		securityAudit.LogFileValidation(r, requestID, header.Filename, false)
+		logger.WithError(err).WithField("file_name", header.Filename).Error("File validation failed")
 		return "", "", err
 	}
 
-	securityAudit.LogFileValidation(r, requestID, header.Filename, true)
+	logger.WithFields(logrus.Fields{
+		"file_name":      fileName,
+		"content_length": len(content),
+	}).Debug("File processed successfully")
+
 	return content, fileName, nil
 }
 
-func handleStreamingRequest(w http.ResponseWriter, r *http.Request, apiKey, question, fileContent, fileName, language, requestID string) {
+func handleStreamingRequest(w http.ResponseWriter, r *http.Request, apiKey, question, fileContent, fileName, language string, ctx context.Context) {
+	logger := getLoggerFromContext(ctx)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		sendErrorResponse(w, requestID, "Streaming not supported", nil, http.StatusInternalServerError)
+		logger.Error("Streaming not supported by response writer")
+		sendErrorResponse(w, ctx, "Streaming not supported", nil, http.StatusInternalServerError)
 		return
 	}
 
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	messages := prepareMessages(question, fileContent, fileName, language)
@@ -536,30 +682,38 @@ func handleStreamingRequest(w http.ResponseWriter, r *http.Request, apiKey, ques
 
 	jsonBody, err := json.Marshal(requestBody)
 	if err != nil {
-		sendStreamError(w, requestID, "Failed to marshal request", err)
+		logger.WithError(err).Error("Failed to marshal request")
+		sendStreamError(w, ctx, "Failed to marshal request", err)
 		return
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", deepSeekURL, bytes.NewReader(jsonBody))
 	if err != nil {
-		sendStreamError(w, requestID, "Failed to create request", err)
+		logger.WithError(err).Error("Failed to create request")
+		sendStreamError(w, ctx, "Failed to create request", err)
 		return
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	logger.Printf("[%s] Sending streaming request to DeepSeek API", requestID)
+	logger.WithField("api_url", deepSeekURL).Info("Sending streaming request to DeepSeek API")
+
 	resp, err := apiClient.Do(req)
 	if err != nil {
-		sendStreamError(w, requestID, "API request failed", err)
+		logger.WithError(err).Error("API request failed")
+		sendStreamError(w, ctx, "API request failed", err)
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		sendStreamError(w, requestID, fmt.Sprintf("API returned %d", resp.StatusCode), fmt.Errorf("%s", string(body)))
+		logger.WithFields(logrus.Fields{
+			"status_code": resp.StatusCode,
+			"response":    string(body),
+		}).Error("DeepSeek API returned error")
+		sendStreamError(w, ctx, fmt.Sprintf("API returned %d", resp.StatusCode), fmt.Errorf("%s", string(body)))
 		return
 	}
 
@@ -567,6 +721,7 @@ func handleStreamingRequest(w http.ResponseWriter, r *http.Request, apiKey, ques
 	for {
 		select {
 		case <-ctx.Done():
+			logger.Debug("Streaming context cancelled")
 			return
 		default:
 			var event struct {
@@ -581,9 +736,11 @@ func handleStreamingRequest(w http.ResponseWriter, r *http.Request, apiKey, ques
 				if err == io.EOF {
 					fmt.Fprintf(w, "event: end\ndata: {}\n\n")
 					flusher.Flush()
+					logger.Debug("Streaming completed successfully")
 					return
 				}
-				sendStreamError(w, requestID, "Failed to decode response", err)
+				logger.WithError(err).Error("Failed to decode streaming response")
+				sendStreamError(w, ctx, "Failed to decode response", err)
 				return
 			}
 
@@ -595,25 +752,30 @@ func handleStreamingRequest(w http.ResponseWriter, r *http.Request, apiKey, ques
 	}
 }
 
-func handleRegularRequest(w http.ResponseWriter, r *http.Request, apiKey, question, fileContent, fileName, language, requestID string) {
+func handleRegularRequest(w http.ResponseWriter, r *http.Request, apiKey, question, fileContent, fileName, language string, ctx context.Context) {
+	logger := getLoggerFromContext(ctx)
+
 	cacheKey := generateCacheKey(question, fileContent, language)
 	if cachedResponse, ok := cache.Load(cacheKey); ok {
-		logger.Printf("[%s] Serving cached response", requestID)
-		sendSuccessResponse(w, requestID, cachedResponse.(string))
+		logger.Info("Serving response from cache")
+		sendSuccessResponse(w, ctx, cachedResponse.(string))
 		return
 	}
 
-	response, err := sendToDeepSeekAPI(r.Context(), apiKey, question, fileContent, fileName, language, requestID)
+	response, err := sendToDeepSeekAPI(ctx, apiKey, question, fileContent, fileName, language)
 	if err != nil {
-		sendErrorResponse(w, requestID, "API request failed", err, http.StatusInternalServerError)
+		logger.WithError(err).Error("DeepSeek API request failed")
+		sendErrorResponse(w, ctx, "API request failed", err, http.StatusInternalServerError)
 		return
 	}
 
 	cache.Store(cacheKey, response)
-	sendSuccessResponse(w, requestID, response)
+	sendSuccessResponse(w, ctx, response)
 }
 
-func sendToDeepSeekAPI(ctx context.Context, apiKey, question, fileContent, fileName, language, requestID string) (string, error) {
+func sendToDeepSeekAPI(ctx context.Context, apiKey, question, fileContent, fileName, language string) (string, error) {
+	logger := getLoggerFromContext(ctx)
+
 	messages := prepareMessages(question, fileContent, fileName, language)
 	requestBody := map[string]interface{}{
 		"model":       "deepseek-chat",
@@ -625,26 +787,40 @@ func sendToDeepSeekAPI(ctx context.Context, apiKey, question, fileContent, fileN
 
 	jsonBody, err := json.Marshal(requestBody)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal request: %v", err)
+		return "", errors.Wrap(err, "failed to marshal request")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", deepSeekURL, bytes.NewReader(jsonBody))
 	if err != nil {
-		return "", fmt.Errorf("failed to create request: %v", err)
+		return "", errors.Wrap(err, "failed to create request")
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	logger.Printf("[%s] Sending request to DeepSeek API", requestID)
+	logger.Debug("Sending request to DeepSeek API")
+
+	startTime := time.Now()
 	resp, err := apiClient.Do(req)
+	apiDuration := time.Since(startTime)
+
 	if err != nil {
-		return "", fmt.Errorf("API request failed: %v", err)
+		logger.WithError(err).WithField("duration_ms", apiDuration.Milliseconds()).Error("API request failed")
+		return "", errors.Wrap(err, "API request failed")
 	}
 	defer resp.Body.Close()
 
+	logger.WithFields(logrus.Fields{
+		"status_code": resp.StatusCode,
+		"duration_ms": apiDuration.Milliseconds(),
+	}).Info("DeepSeek API response received")
+
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
+		logger.WithFields(logrus.Fields{
+			"status_code": resp.StatusCode,
+			"response":    string(body),
+		}).Error("DeepSeek API returned error")
 		return "", fmt.Errorf("API returned %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -657,12 +833,17 @@ func sendToDeepSeekAPI(ctx context.Context, apiKey, question, fileContent, fileN
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("failed to decode response: %v", err)
+		logger.WithError(err).Error("Failed to decode API response")
+		return "", errors.Wrap(err, "failed to decode response")
 	}
 
 	if len(result.Choices) == 0 {
-		return "", fmt.Errorf("empty response from API")
+		logger.Error("Empty response from DeepSeek API")
+		return "", errors.New("empty response from API")
 	}
+
+	responseLength := len(result.Choices[0].Message.Content)
+	logger.WithField("response_length", responseLength).Debug("API response processed")
 
 	return result.Choices[0].Message.Content, nil
 }
@@ -670,12 +851,12 @@ func sendToDeepSeekAPI(ctx context.Context, apiKey, question, fileContent, fileN
 func saveFile(src io.Reader, dstPath string) error {
 	dst, err := os.Create(dstPath)
 	if err != nil {
-		return fmt.Errorf("failed to create file: %v", err)
+		return errors.Wrap(err, "failed to create file")
 	}
 	defer dst.Close()
 
 	if _, err := io.Copy(dst, src); err != nil {
-		return fmt.Errorf("failed to save file: %v", err)
+		return errors.Wrap(err, "failed to save file")
 	}
 	return nil
 }
@@ -724,17 +905,31 @@ func buildSystemMessage(language, fileName string) string {
 	return message
 }
 
-func sendSuccessResponse(w http.ResponseWriter, requestID, response string) {
+func sendSuccessResponse(w http.ResponseWriter, ctx context.Context, response string) {
+	logger := getLoggerFromContext(ctx)
+
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]string{
 		"response": response,
 	}); err != nil {
-		logger.Printf("[%s] Failed to encode response: %v", requestID, err)
+		logger.WithError(err).Error("Failed to encode success response")
 	}
 }
 
-func sendErrorResponse(w http.ResponseWriter, requestID, message string, err error, status int) {
-	logger.Printf("[%s] Error: %s - %v", requestID, message, err)
+func sendErrorResponse(w http.ResponseWriter, ctx context.Context, message string, err error, status int) {
+	logger := getLoggerFromContext(ctx)
+
+	logFields := logrus.Fields{
+		"status_code": status,
+		"error":       message,
+	}
+
+	if err != nil {
+		logFields["error_details"] = err.Error()
+		logger.WithFields(logFields).Error("Request failed with error")
+	} else {
+		logger.WithFields(logFields).Warn("Request failed")
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -747,12 +942,20 @@ func sendErrorResponse(w http.ResponseWriter, requestID, message string, err err
 	}
 
 	if err := json.NewEncoder(w).Encode(response); err != nil {
-		logger.Printf("[%s] Failed to encode error response: %v", requestID, err)
+		logger.WithError(err).Error("Failed to encode error response")
 	}
 }
 
-func sendStreamError(w http.ResponseWriter, requestID, message string, err error) {
-	logger.Printf("[%s] Stream error: %s - %v", requestID, message, err)
+func sendStreamError(w http.ResponseWriter, ctx context.Context, message string, err error) {
+	logger := getLoggerFromContext(ctx)
+
+	logFields := logrus.Fields{"error": message}
+	if err != nil {
+		logFields["error_details"] = err.Error()
+		logger.WithFields(logFields).Error("Stream error occurred")
+	} else {
+		logger.WithFields(logFields).Warn("Stream error occurred")
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	fmt.Fprintf(w, "event: error\ndata: %s\n\n", message)
